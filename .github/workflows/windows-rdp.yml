@@ -1,108 +1,55 @@
 
-#Requires -RunAsAdministrator
+name: Windows VPS Manager
 
-$ErrorActionPreference = "Stop"
+on:
+  workflow_dispatch:
 
-# Configuration
-$UserName = "NvDAdmin"
-$TailscaleExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+permissions:
+  contents: read
 
-Write-Host "=== Windows VPS Configuration ===" -ForegroundColor Cyan
+jobs:
+  check-vps:
+    name: Check Windows VPS
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 30
 
-# 1. Check Tailscale
-if (!(Test-Path $TailscaleExe)) {
-    throw "Tailscale is not installed. Install it and connect your VPS first."
-}
+    steps:
+      - name: Check Windows System
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
 
-$TailscaleIP = (& $TailscaleExe ip -4 2>$null |
-    Select-Object -First 1).Trim()
+          Write-Host "Windows VPS is connected"
 
-if ([string]::IsNullOrWhiteSpace($TailscaleIP)) {
-    throw "Tailscale is not connected. Connect it before continuing."
-}
+          Get-ComputerInfo |
+            Select-Object WindowsProductName,
+                          WindowsVersion,
+                          OsArchitecture
 
-Write-Host "Tailscale IP: $TailscaleIP" -ForegroundColor Green
+      - name: Check RDP
+        shell: pwsh
+        run: |
+          $RDP = Get-Service TermService
 
-# 2. Create or update administrator account
-$Password = Read-Host "Enter a NEW strong password" -AsSecureString
+          Write-Host "RDP Status: $($RDP.Status)"
 
-$ExistingUser = Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue
+          if ($RDP.Status -ne "Running") {
+            Start-Service TermService
+          }
 
-if ($null -eq $ExistingUser) {
-    New-LocalUser -Name $UserName `
-        -Password $Password `
-        -Description "Private VPS Administrator" | Out-Null
-    Write-Host "Administrator account created."
-}
-else {
-    Set-LocalUser -Name $UserName -Password $Password
-    Write-Host "Administrator password updated."
-}
+          Get-NetTCPConnection `
+            -LocalPort 3389 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
 
-# 3. Add account to local administrator group
-$AdminGroup = Get-LocalGroup -SID "S-1-5-32-544"
-$RDPGroup = Get-LocalGroup -SID "S-1-5-32-555"
+      - name: Check Tailscale
+        shell: pwsh
+        run: |
+          $TS = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-foreach ($Group in @($AdminGroup, $RDPGroup)) {
-    $Members = Get-LocalGroupMember -Group $Group.Name `
-        -ErrorAction SilentlyContinue
+          if (!(Test-Path $TS)) {
+            throw "Tailscale is not installed"
+          }
 
-    if ($Members.Name -notcontains "$env:COMPUTERNAME\$UserName") {
-        Add-LocalGroupMember -Group $Group.Name -Member $UserName
-    }
-}
-
-# 4. Enable Remote Desktop with NLA
-Set-ItemProperty `
-    -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
-    -Name "fDenyTSConnections" -Value 0
-
-Set-ItemProperty `
-    -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-    -Name "UserAuthentication" -Value 1
-
-Set-Service -Name TermService -StartupType Automatic
-Start-Service -Name TermService
-
-# 5. Disable broad built-in RDP firewall rules
-Disable-NetFirewallRule `
-    -Name "RemoteDesktop-UserMode-In-TCP",
-          "RemoteDesktop-UserMode-In-UDP" `
-    -ErrorAction SilentlyContinue
-
-# 6. Allow RDP only through Tailscale
-Get-NetFirewallRule -DisplayName "RDP-Tailscale-Only" `
-    -ErrorAction SilentlyContinue |
-    Remove-NetFirewallRule
-
-New-NetFirewallRule `
-    -DisplayName "RDP-Tailscale-Only" `
-    -Direction Inbound `
-    -Protocol TCP `
-    -LocalPort 3389 `
-    -RemoteAddress "100.64.0.0/10" `
-    -Action Allow `
-    -Profile Any
-
-# 7. Check RDP listener
-$Listener = Get-NetTCPConnection -LocalPort 3389 `
-    -State Listen -ErrorAction SilentlyContinue
-
-if (!$Listener) {
-    Write-Warning "RDP listener not detected yet."
-}
-else {
-    Write-Host "RDP listener is active." -ForegroundColor Green
-}
-
-# 8. Display connection information
-Write-Host ""
-Write-Host "========== VPS READY ==========" -ForegroundColor Green
-Write-Host "IP       : $TailscaleIP" -ForegroundColor Yellow
-Write-Host "Username : .\$UserName" -ForegroundColor Yellow
-Write-Host "Port     : 3389" -ForegroundColor Yellow
-Write-Host "Security : NLA enabled" -ForegroundColor Green
-Write-Host "Access   : Tailscale network only" -ForegroundColor Green
-Write-Host "===============================" -ForegroundColor Green
-
-$Password = $null
+          & $TS status
+          & $TS ip -4
